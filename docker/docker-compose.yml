@@ -1,0 +1,179 @@
+# MIT License
+# Copyright (c) 2026 Irfan Syazwan / Aexoryn RAG
+#
+# docker-compose.yml — Full Aexoryn RAG stack
+#
+# Services:
+#   aexoryn-rag   — FastAPI application (4 workers)
+#   postgres      — PostgreSQL 16 with pgvector
+#   qdrant        — Qdrant vector database
+#   redis         — Redis 7 for caching and rate limiting
+#   nginx         — Reverse proxy + SSL termination
+#
+# Usage:
+#   docker compose up -d              # Start all services
+#   docker compose logs -f aexoryn    # Tail application logs
+#   docker compose down -v            # Stop and remove volumes
+
+version: "3.9"
+
+networks:
+  aexoryn_net:
+    driver: bridge
+
+volumes:
+  postgres_data:
+  qdrant_data:
+  redis_data:
+  nginx_certs:
+
+services:
+  # ──────────────────────────────────────────────────────────────────────────
+  # PostgreSQL 16 + pgvector
+  # ──────────────────────────────────────────────────────────────────────────
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: aexoryn_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: aexoryn_rag
+      POSTGRES_USER: aexoryn
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-aexoryn_secret_change_me}
+      PGDATA: /var/lib/postgresql/data/pgdata
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./docker/postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    ports:
+      - "5432:5432"
+    networks:
+      - aexoryn_net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U aexoryn -d aexoryn_rag"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  # ──────────────────────────────────────────────────────────────────────────
+  # Qdrant Vector Database
+  # ──────────────────────────────────────────────────────────────────────────
+  qdrant:
+    image: qdrant/qdrant:v1.10.0
+    container_name: aexoryn_qdrant
+    restart: unless-stopped
+    environment:
+      QDRANT__SERVICE__API_KEY: ${QDRANT_API_KEY:-}
+      QDRANT__SERVICE__GRPC_PORT: 6334
+    volumes:
+      - qdrant_data:/qdrant/storage
+    ports:
+      - "6333:6333"
+      - "6334:6334"
+    networks:
+      - aexoryn_net
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:6333/healthz || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  # ──────────────────────────────────────────────────────────────────────────
+  # Redis 7
+  # ──────────────────────────────────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    container_name: aexoryn_redis
+    restart: unless-stopped
+    command: >
+      redis-server
+      --requirepass ${REDIS_PASSWORD:-redis_secret_change_me}
+      --maxmemory 512mb
+      --maxmemory-policy allkeys-lru
+      --appendonly yes
+    volumes:
+      - redis_data:/data
+    ports:
+      - "6379:6379"
+    networks:
+      - aexoryn_net
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD:-redis_secret_change_me}", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+
+  # ──────────────────────────────────────────────────────────────────────────
+  # Aexoryn RAG Application
+  # ──────────────────────────────────────────────────────────────────────────
+  aexoryn:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+      target: runtime
+    container_name: aexoryn_rag
+    restart: unless-stopped
+    env_file:
+      - ../.env
+    environment:
+      POSTGRES_URL: postgresql+asyncpg://aexoryn:${POSTGRES_PASSWORD:-aexoryn_secret_change_me}@postgres:5432/aexoryn_rag
+      REDIS_URL: redis://:${REDIS_PASSWORD:-redis_secret_change_me}@redis:6379/0
+      QDRANT_URL: http://qdrant:6333
+      QDRANT_API_KEY: ${QDRANT_API_KEY:-}
+      ENVIRONMENT: ${ENVIRONMENT:-production}
+    ports:
+      - "8000:8000"
+    networks:
+      - aexoryn_net
+    depends_on:
+      postgres:
+        condition: service_healthy
+      qdrant:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8000/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 45s
+    volumes:
+      - ./logs:/app/logs
+
+  # ──────────────────────────────────────────────────────────────────────────
+  # Nginx Reverse Proxy
+  # ──────────────────────────────────────────────────────────────────────────
+  nginx:
+    image: nginx:1.27-alpine
+    container_name: aexoryn_nginx
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./docker/nginx.conf:/etc/nginx/nginx.conf:ro
+      - nginx_certs:/etc/nginx/certs
+    networks:
+      - aexoryn_net
+    depends_on:
+      - aexoryn
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost/health || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  # ──────────────────────────────────────────────────────────────────────────
+  # Arize Phoenix — RAG Observability (Optional)
+  # ──────────────────────────────────────────────────────────────────────────
+  phoenix:
+    image: arizephoenix/phoenix:latest
+    container_name: aexoryn_phoenix
+    restart: unless-stopped
+    ports:
+      - "6006:6006"
+    networks:
+      - aexoryn_net
+    profiles:
+      - observability
