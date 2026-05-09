@@ -140,7 +140,7 @@ aexoryn-rag/
 ### 1. Clone and Set Up Environment
 
 ```bash
-git clone https://github.com/aexoryn/aexoryn-rag.git
+git clone https://github.com/aexoryn-code/aexoryn-rag.git
 cd aexoryn-rag
 
 python -m venv .venv
